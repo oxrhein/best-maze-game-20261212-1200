@@ -1,0 +1,686 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sinta Has 90 Seconds to Cross Pasar Senen Before the Last KRL Leaves</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #14101f; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Sinta Has 90 Seconds to Cross Pasar Senen Before the Last KRL Leaves: a shifting-stall maze. Move with WASD or arrow keys, find the ticket-counter key, reach the KRL gate before the timer runs out."></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+// Sinta Has 90 Seconds to Cross Pasar Senen Before the Last KRL Leaves
+// A 31x21 night-market maze. The stalls are the walls, and every 10 seconds
+// the stallholders shuffle them: some aisles close, others open, but never
+// so the way to the ticket key or the KRL gate is cut off. Grab the key,
+// reach the gate, beat the last train. Score = seconds left x 100 - steps.
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const statusEl = document.getElementById('status');
+const W = 1280, H = 800;
+const COLS = 31, ROWS = 21, TILE = 27;
+const MX = 34, MY = 128;                 // maze origin
+const RUN_SECONDS = 90, SHIFT_EVERY = 10, FOG_R = 4;
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot') || '';
+
+function mulberry(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+let seed = parseInt(params.get('seed') || '', 10);
+if (!Number.isFinite(seed)) seed = 20261212;
+let rng = mulberry(seed);
+
+// ---- maze generation: recursive backtracker on the odd lattice ----
+let grid, start, exitCell, keyCell, gates, shiftCells;
+function idx(x, y) { return y * COLS + x; }
+function inB(x, y) { return x >= 0 && y >= 0 && x < COLS && y < ROWS; }
+function buildMaze() {
+  rng = mulberry(seed);
+  grid = new Array(COLS * ROWS).fill(1); // 1 = stall wall, 0 = aisle
+  const stack = [[1, 1]];
+  grid[idx(1, 1)] = 0;
+  while (stack.length) {
+    const [cx, cy] = stack[stack.length - 1];
+    const dirs = [[2, 0], [-2, 0], [0, 2], [0, -2]]
+      .filter(([dx, dy]) => inB(cx + dx, cy + dy) && grid[idx(cx + dx, cy + dy)] === 1);
+    if (!dirs.length) { stack.pop(); continue; }
+    const [dx, dy] = dirs[Math.floor(rng() * dirs.length)];
+    grid[idx(cx + dx / 2, cy + dy / 2)] = 0;
+    grid[idx(cx + dx, cy + dy)] = 0;
+    stack.push([cx + dx, cy + dy]);
+  }
+  // Knock a few loops so shifting stalls have somewhere to go.
+  for (let i = 0; i < 26; i++) {
+    const x = 1 + Math.floor(rng() * (COLS - 2));
+    const y = 1 + Math.floor(rng() * (ROWS - 2));
+    if (grid[idx(x, y)] === 1 && ((grid[idx(x - 1, y)] === 0 && grid[idx(x + 1, y)] === 0) ||
+        (grid[idx(x, y - 1)] === 0 && grid[idx(x, y + 1)] === 0))) grid[idx(x, y)] = 0;
+  }
+  start = { x: 1, y: ROWS - 2 };
+  exitCell = { x: COLS - 2, y: 1 };
+  // Key: a far dead-ish aisle, far from both start and gate.
+  const fromStart = bfs(start.x, start.y);
+  let best = -1; keyCell = { x: 15, y: 10 };
+  for (let y = 1; y < ROWS - 1; y++) for (let x = 1; x < COLS - 1; x++) {
+    if (grid[idx(x, y)] !== 0) continue;
+    const d = fromStart[idx(x, y)];
+    const de = Math.abs(x - exitCell.x) + Math.abs(y - exitCell.y);
+    if (d > 18 && de > 8 && d + de > best && rng() < 0.7) { best = d + de; keyCell = { x, y }; }
+  }
+  // Three named gates on aisles: two market gates that swing with the
+  // stall shuffle, and the KRL gate at the exit (locked until the key).
+  gates = [];
+  const gateSpots = [[10, 5], [20, 15]];
+  for (const [gx, gy] of gateSpots) {
+    let found = null;
+    for (let r = 0; r < 8 && !found; r++)
+      for (let y = Math.max(1, gy - r); y <= Math.min(ROWS - 2, gy + r) && !found; y++)
+        for (let x = Math.max(1, gx - r); x <= Math.min(COLS - 2, gx + r); x++)
+          if (grid[idx(x, y)] === 0 && !(x === start.x && y === start.y)) { found = { x, y }; break; }
+    if (found) gates.push(found);
+  }
+  // Shift candidates: interior stall cells flanked by aisles (can open)
+  // and aisle cells that are not critical (can close). Re-checked live.
+  shiftCells = [];
+  for (let y = 2; y < ROWS - 2; y++) for (let x = 2; x < COLS - 2; x++) {
+    if (grid[idx(x, y)] === 1 &&
+        ((grid[idx(x - 1, y)] === 0 && grid[idx(x + 1, y)] === 0) ||
+         (grid[idx(x, y - 1)] === 0 && grid[idx(x, y + 1)] === 0)))
+      shiftCells.push({ x, y });
+  }
+}
+function bfs(sx, sy, blocked) {
+  const dist = new Array(COLS * ROWS).fill(-1);
+  const q = [[sx, sy]]; dist[idx(sx, sy)] = 0;
+  while (q.length) {
+    const [x, y] = q.shift();
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (!inB(nx, ny) || dist[idx(nx, ny)] !== -1) continue;
+      if (grid[idx(nx, ny)] === 1) continue;
+      if (blocked && blocked.has(idx(nx, ny))) continue;
+      dist[idx(nx, ny)] = dist[idx(x, y)] + 1;
+      q.push([nx, ny]);
+    }
+  }
+  return dist;
+}
+function bfsPath(sx, sy, tx, ty) {
+  const prev = new Array(COLS * ROWS).fill(-2);
+  const q = [[sx, sy]]; prev[idx(sx, sy)] = -1;
+  while (q.length) {
+    const [x, y] = q.shift();
+    if (x === tx && y === ty) break;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (!inB(nx, ny) || prev[idx(nx, ny)] !== -2 || grid[idx(nx, ny)] === 1) continue;
+      prev[idx(nx, ny)] = idx(x, y); q.push([nx, ny]);
+    }
+  }
+  if (prev[idx(tx, ty)] === -2) return [];
+  const path = []; let cur = idx(tx, ty);
+  while (cur !== -1) { path.push({ x: cur % COLS, y: Math.floor(cur / COLS) }); cur = prev[cur]; }
+  return path.reverse();
+}
+
+// ---- game state ----
+let phase = 'title'; // title | play | win | lose
+let px, py, rx, ry, facing, steps, timeLeft, hasKey, explored, seen;
+let shiftIn, shiftWarn, banner, bannerT, trail, score, bestScore, moveCd, keys;
+let openedByShift = new Set(), closedByShift = new Set();
+bestScore = 0;
+try { bestScore = parseInt(localStorage.getItem('sinta-best') || '0', 10) || 0; } catch (e) { /* offline file */ }
+
+function reset() {
+  buildMaze();
+  px = start.x; py = start.y; rx = px; ry = py; facing = 1;
+  steps = 0; timeLeft = RUN_SECONDS; hasKey = false;
+  explored = new Set(); seen = new Set(); trail = [];
+  shiftIn = SHIFT_EVERY; shiftWarn = 0; banner = ''; bannerT = 0;
+  score = 0; moveCd = 0; keys = {};
+  openedByShift = new Set(); closedByShift = new Set();
+  markSeen();
+}
+function markSeen() {
+  seen = new Set();
+  for (let y = py - FOG_R; y <= py + FOG_R; y++)
+    for (let x = px - FOG_R; x <= px + FOG_R; x++) {
+      if (!inB(x, y)) continue;
+      const d = Math.hypot(x - px, y - py);
+      if (d <= FOG_R + 0.4) { explored.add(idx(x, y)); seen.add(idx(x, y)); }
+    }
+}
+function say(t) { statusEl.textContent = t; }
+
+// ---- tiny WebAudio: steps, key chime, stall shuffle, train ----
+let AC = null;
+function audio() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; } }
+  if (AC && AC.state === 'suspended') AC.resume();
+  return AC;
+}
+function tone(f, dur, type, vol, when) {
+  const ac = audio(); if (!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain();
+  const t = ac.currentTime + (when || 0);
+  o.type = type || 'sine'; o.frequency.setValueAtTime(f, t);
+  g.gain.setValueAtTime(vol || 0.08, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(ac.destination); o.start(t); o.stop(t + dur + 0.02);
+}
+const sfx = {
+  step() { tone(180 + Math.random() * 60, 0.05, 'triangle', 0.03); },
+  bump() { tone(90, 0.08, 'square', 0.04); },
+  key() { [880, 1174, 1568].forEach((f, i) => tone(f, 0.22, 'sine', 0.09, i * 0.09)); },
+  shift() { tone(70, 0.5, 'sawtooth', 0.05); tone(55, 0.6, 'triangle', 0.07, 0.05); },
+  locked() { tone(220, 0.12, 'square', 0.06); tone(185, 0.16, 'square', 0.06, 0.12); },
+  win() { [523, 659, 784, 1046, 1318].forEach((f, i) => tone(f, 0.35, 'triangle', 0.1, i * 0.13)); },
+  lose() { [392, 330, 262, 196].forEach((f, i) => tone(f, 0.4, 'triangle', 0.09, i * 0.2)); },
+  horn() { tone(311, 0.7, 'sawtooth', 0.06); tone(392, 0.7, 'sawtooth', 0.05); },
+};
+
+// ---- the stall shuffle: never cuts off key or gate ----
+function shuffleStalls() {
+  // Close up to 3 non-critical aisles, open up to 3 stall cells.
+  const aisles = [];
+  for (let y = 2; y < ROWS - 2; y++) for (let x = 2; x < COLS - 2; x++) {
+    if (grid[idx(x, y)] !== 0) continue;
+    if ((x === px && y === py) || (x === keyCell.x && y === keyCell.y) ||
+        (x === exitCell.x && y === exitCell.y) || (x === start.x && y === start.y)) continue;
+    if (Math.abs(x - px) + Math.abs(y - py) < 3) continue;
+    aisles.push({ x, y });
+  }
+  let closed = 0;
+  for (let tries = 0; tries < 40 && closed < 3; tries++) {
+    const c = aisles[Math.floor(rng() * aisles.length)];
+    if (!c || grid[idx(c.x, c.y)] !== 0) continue;
+    grid[idx(c.x, c.y)] = 1;
+    const d = bfs(px, py);
+    const okKey = hasKey || d[idx(keyCell.x, keyCell.y)] >= 0;
+    const okExit = d[idx(exitCell.x, exitCell.y)] >= 0;
+    if (okKey && okExit) { closed++; closedByShift.add(idx(c.x, c.y)); }
+    else grid[idx(c.x, c.y)] = 0;
+  }
+  let opened = 0;
+  for (let tries = 0; tries < 40 && opened < 3; tries++) {
+    const c = shiftCells[Math.floor(rng() * shiftCells.length)];
+    if (!c || grid[idx(c.x, c.y)] !== 1) continue;
+    grid[idx(c.x, c.y)] = 0; opened++; openedByShift.add(idx(c.x, c.y));
+    explored.delete(idx(c.x, c.y));
+  }
+  banner = 'The stalls shuffle! Aisles move…';
+  bannerT = 2.2;
+  sfx.shift();
+  say('The market stalls shuffled. Some aisles moved.');
+}
+
+// ---- movement ----
+function tryMove(dx, dy) {
+  if (phase !== 'play') return;
+  const nx = px + dx, ny = py + dy;
+  if (dx) facing = dx;
+  if (!inB(nx, ny) || grid[idx(nx, ny)] === 1) { sfx.bump(); return; }
+  px = nx; py = ny; steps++;
+  trail.push(idx(px, py)); if (trail.length > 400) trail.shift();
+  markSeen(); sfx.step();
+  if (!hasKey && px === keyCell.x && py === keyCell.y) {
+    hasKey = true; sfx.key();
+    banner = 'Ticket-counter key! Now run for the KRL gate →';
+    bannerT = 2.6;
+    say('You got the ticket-counter key. Run to the KRL gate.');
+  }
+  if (px === exitCell.x && py === exitCell.y) {
+    if (hasKey) winRun();
+    else {
+      sfx.locked();
+      banner = 'Locked! The gate needs the ticket-counter key 🔑';
+      bannerT = 2.4;
+      say('The KRL gate is locked. Find the ticket-counter key first.');
+    }
+  }
+}
+function winRun() {
+  phase = 'win';
+  score = Math.max(0, Math.ceil(timeLeft) * 100 - steps);
+  if (score > bestScore) {
+    bestScore = score;
+    try { localStorage.setItem('sinta-best', String(bestScore)); } catch (e) { /* ignore */ }
+  }
+  sfx.horn(); sfx.win();
+  say('Sinta caught the last KRL. Score ' + score + '.');
+}
+function loseRun() {
+  phase = 'lose'; score = 0;
+  sfx.horn(); sfx.lose();
+  say('The last KRL left without Sinta.');
+}
+function startRun() {
+  reset(); phase = 'play'; audio();
+  banner = 'Find the 🔑 ticket key, then the KRL gate — 90 seconds!';
+  bannerT = 3;
+  say('Run started. Ninety seconds. Find the key, then the gate.');
+}
+
+// ---- input ----
+const DIRS = {
+  ArrowUp: [0, -1], KeyW: [0, -1], ArrowDown: [0, 1], KeyS: [0, 1],
+  ArrowLeft: [-1, 0], KeyA: [-1, 0], ArrowRight: [1, 0], KeyD: [1, 0],
+};
+addEventListener('keydown', (e) => {
+  if (DIRS[e.code]) { keys[e.code] = true; e.preventDefault(); }
+  if (e.code === 'Enter' || e.code === 'Space') {
+    if (phase !== 'play') startRun();
+    e.preventDefault();
+  }
+  if (e.code === 'KeyR' && phase !== 'title') startRun();
+  if (e.code === 'KeyN') { seed++; startRun(); }
+});
+addEventListener('keyup', (e) => { keys[e.code] = false; });
+let touchStart = null;
+cv.addEventListener('pointerdown', (e) => {
+  audio();
+  if (phase !== 'play') { startRun(); return; }
+  touchStart = { x: e.clientX, y: e.clientY };
+});
+cv.addEventListener('pointerup', (e) => {
+  if (!touchStart || phase !== 'play') return;
+  const dx = e.clientX - touchStart.x, dy = e.clientY - touchStart.y;
+  touchStart = null;
+  if (Math.hypot(dx, dy) < 14) return;
+  if (Math.abs(dx) > Math.abs(dy)) tryMove(Math.sign(dx), 0);
+  else tryMove(0, Math.sign(dy));
+});
+
+// ---- update ----
+let last = performance.now();
+function update(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (phase === 'play' && !SHOT) {
+    timeLeft -= dt;
+    if (timeLeft <= 0) { timeLeft = 0; loseRun(); }
+    shiftIn -= dt;
+    shiftWarn = shiftIn <= 2 ? shiftIn : 0;
+    if (shiftIn <= 0) { shuffleStalls(); shiftIn = SHIFT_EVERY; }
+    moveCd -= dt;
+    if (moveCd <= 0) {
+      for (const code in DIRS) if (keys[code]) { tryMove(DIRS[code][0], DIRS[code][1]); moveCd = 0.13; break; }
+    }
+  }
+  if (bannerT > 0) bannerT -= dt;
+  rx += (px - rx) * Math.min(1, dt * 14);
+  ry += (py - ry) * Math.min(1, dt * 14);
+  draw(now / 1000);
+  requestAnimationFrame(update);
+}
+
+// ---- drawing ----
+const AWNINGS = ['#c94f4f', '#e08a3c', '#3c8a6d', '#4f6dc9', '#9b4fc9', '#c9a44f', '#4fb8c9'];
+function hash2(x, y) { let h = (x * 374761393 + y * 668265263) ^ seed; h = (h ^ (h >> 13)) * 1274126177; return ((h ^ (h >> 16)) >>> 0) / 4294967295; }
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function text(t, x, y, size, color, align, weight) {
+  ctx.font = (weight || 700) + ' ' + size + 'px system-ui, sans-serif';
+  ctx.fillStyle = color; ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(t, x, y);
+}
+function drawStall(x, y, pxX, pxY, dim, t) {
+  const c = AWNINGS[Math.floor(hash2(x, y) * AWNINGS.length)];
+  ctx.fillStyle = dim ? '#332a4d' : '#453460';
+  ctx.fillRect(pxX, pxY, TILE, TILE);
+  // crates
+  ctx.fillStyle = dim ? '#2e2540' : '#5a4632';
+  ctx.fillRect(pxX + 3, pxY + TILE - 10, 9, 7);
+  ctx.fillRect(pxX + TILE - 12, pxY + TILE - 10, 9, 7);
+  // striped awning
+  const shake = shiftWarn > 0 && hash2(x + 9, y) < 0.25 ? Math.sin(t * 40 + x) * 1.2 : 0;
+  for (let i = 0; i < 4; i++) {
+    ctx.fillStyle = i % 2 ? (dim ? '#3d3350' : '#f2e4c8') : (dim ? '#463a5c' : c);
+    ctx.beginPath();
+    ctx.moveTo(pxX + i * TILE / 4 + shake, pxY + 2);
+    ctx.lineTo(pxX + (i + 1) * TILE / 4 + shake, pxY + 2);
+    ctx.lineTo(pxX + (i + 1) * TILE / 4 - 2 + shake, pxY + 13);
+    ctx.lineTo(pxX + i * TILE / 4 + 2 + shake, pxY + 13);
+    ctx.closePath(); ctx.fill();
+  }
+  // goods dots under the awning
+  if (!dim) {
+    const goods = ['#ffb84f', '#ff6b6b', '#7be495', '#ffd93d'];
+    for (let i = 0; i < 3; i++) {
+      ctx.fillStyle = goods[Math.floor(hash2(x * 3 + i, y) * goods.length)];
+      ctx.beginPath();
+      ctx.arc(pxX + 7 + i * 7, pxY + 18, 2.6, 0, 7); ctx.fill();
+    }
+  }
+}
+function drawSinta(cx, cy, t) {
+  const bob = Math.sin(t * 8) * 1.2;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath(); ctx.ellipse(cx, cy + 11, 9, 3.5, 0, 0, 7); ctx.fill();
+  // teal dress
+  ctx.fillStyle = '#12a5a0';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 4 + bob); ctx.lineTo(cx - 9, cy + 11); ctx.lineTo(cx + 9, cy + 11);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#0d7d7a';
+  ctx.fillRect(cx - 9, cy + 8, 18, 3);
+  // bag of market shopping
+  ctx.fillStyle = '#e08a3c';
+  ctx.fillRect(cx + facing * 7 - 3, cy + 2 + bob, 7, 8);
+  ctx.fillStyle = '#7be495';
+  ctx.beginPath(); ctx.arc(cx + facing * 7, cy + 1 + bob, 3, 0, 7); ctx.fill();
+  // head + scarf
+  ctx.fillStyle = '#f2c49b';
+  ctx.beginPath(); ctx.arc(cx, cy - 8 + bob, 6.5, 0, 7); ctx.fill();
+  ctx.fillStyle = '#e75480';
+  ctx.beginPath(); ctx.arc(cx, cy - 10 + bob, 7, Math.PI * 0.95, Math.PI * 2.05); ctx.fill();
+  ctx.fillRect(cx - 7, cy - 10 + bob, 3.5, 9);
+  ctx.fillRect(cx + 3.5, cy - 10 + bob, 3.5, 9);
+  // eyes
+  ctx.fillStyle = '#26202e';
+  ctx.beginPath(); ctx.arc(cx - 2.4 + facing, cy - 8 + bob, 1.1, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(cx + 2.4 + facing, cy - 8 + bob, 1.1, 0, 7); ctx.fill();
+  // lantern glow in hand
+  const g = ctx.createRadialGradient(cx, cy, 4, cx, cy, TILE * (FOG_R + 0.6));
+  g.addColorStop(0, 'rgba(255,196,86,0.20)');
+  g.addColorStop(1, 'rgba(255,196,86,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(cx - TILE * 5, cy - TILE * 5, TILE * 10, TILE * 10);
+}
+function drawKey(cx, cy, t) {
+  const bob = Math.sin(t * 3.4) * 2.5;
+  const g = ctx.createRadialGradient(cx, cy + bob, 2, cx, cy + bob, 26);
+  g.addColorStop(0, 'rgba(255,217,61,0.55)'); g.addColorStop(1, 'rgba(255,217,61,0)');
+  ctx.fillStyle = g; ctx.fillRect(cx - 28, cy - 28 + bob, 56, 56);
+  ctx.strokeStyle = '#ffd93d'; ctx.lineWidth = 3.4;
+  ctx.beginPath(); ctx.arc(cx - 5, cy + bob, 5.5, 0, 7); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx, cy + bob); ctx.lineTo(cx + 11, cy + bob); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx + 7, cy + bob); ctx.lineTo(cx + 7, cy + 5 + bob); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx + 11, cy + bob); ctx.lineTo(cx + 11, cy + 6 + bob); ctx.stroke();
+}
+function drawGate(pxX, pxY, t, isExit) {
+  ctx.fillStyle = isExit ? '#173a5e' : '#2c4a3a';
+  ctx.fillRect(pxX, pxY, TILE, TILE);
+  ctx.strokeStyle = isExit ? '#ffd93d' : '#7be495'; ctx.lineWidth = 2;
+  ctx.strokeRect(pxX + 1.5, pxY + 1.5, TILE - 3, TILE - 3);
+  // bars
+  ctx.strokeStyle = isExit ? (hasKey ? '#7be495' : '#c94f4f') : '#9fd8b4';
+  ctx.lineWidth = 2.4;
+  for (let i = 1; i <= 3; i++) {
+    ctx.beginPath();
+    ctx.moveTo(pxX + i * TILE / 4, pxY + 8);
+    ctx.lineTo(pxX + i * TILE / 4, pxY + TILE - 3);
+    ctx.stroke();
+  }
+  text(isExit ? 'KRL' : 'GATE', pxX + TILE / 2, pxY + 5, 8.5, isExit ? '#ffd93d' : '#c8f2d8', 'center', 900);
+  if (isExit && !hasKey) text('🔒', pxX + TILE / 2, pxY + TILE / 2 + 3, 12, '#fff', 'center');
+  if (isExit && hasKey) text('➜', pxX + TILE / 2, pxY + TILE / 2 + 3, 14, '#7be495', 'center', 900);
+}
+function drawMaze(t) {
+  // market floor
+  ctx.fillStyle = '#1d1730';
+  ctx.fillRect(MX - 6, MY - 6, COLS * TILE + 12, ROWS * TILE + 12);
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    const X = MX + x * TILE, Y = MY + y * TILE;
+    const id = idx(x, y);
+    const isSeen = seen.has(id) || phase === 'title';
+    const isExplored = explored.has(id) || phase === 'title';
+    if (!isExplored) {
+      // Fog: only the stall silhouettes show, so the maze reads as a
+      // market at night while the aisles stay a secret until walked.
+      if (grid[id] === 1) drawStall(x, y, X, Y, true, t);
+      else { ctx.fillStyle = '#171126'; ctx.fillRect(X, Y, TILE, TILE); }
+      ctx.fillStyle = 'rgba(10,8,20,0.38)'; ctx.fillRect(X, Y, TILE, TILE);
+      continue;
+    }
+    const dim = !isSeen;
+    if (grid[id] === 1) { drawStall(x, y, X, Y, dim, t); continue; }
+    // aisle floor: warm checker + hanging lantern specks
+    ctx.fillStyle = dim ? ((x + y) % 2 ? '#3d3157' : '#453863') : ((x + y) % 2 ? '#5d4a70' : '#68537d');
+    ctx.fillRect(X, Y, TILE, TILE);
+    if (!dim && hash2(x, y + 40) < 0.16) {
+      ctx.fillStyle = 'rgba(255,196,86,0.85)';
+      ctx.beginPath(); ctx.arc(X + TILE / 2, Y + 5, 2.2, 0, 7); ctx.fill();
+    }
+    if (trail.includes(id)) {
+      ctx.fillStyle = 'rgba(255,217,61,0.30)';
+      ctx.beginPath(); ctx.arc(X + TILE / 2, Y + TILE / 2, 3, 0, 7); ctx.fill();
+    }
+    if (openedByShift.has(id)) text('✦', X + TILE / 2, Y + TILE / 2, 12, '#7be495', 'center');
+  }
+  // start marker
+  text('START', MX + start.x * TILE + TILE / 2, MY + start.y * TILE + TILE / 2, 8, '#cbb8ff', 'center', 900);
+  for (const g of gates) if (explored.has(idx(g.x, g.y)) || phase === 'title')
+    drawGate(MX + g.x * TILE, MY + g.y * TILE, t, false);
+  if (explored.has(idx(exitCell.x, exitCell.y)) || phase === 'title' || hasKey)
+    drawGate(MX + exitCell.x * TILE, MY + exitCell.y * TILE, t, true);
+  if (!hasKey && (seen.has(idx(keyCell.x, keyCell.y)) || phase === 'title'))
+    drawKey(MX + keyCell.x * TILE + TILE / 2, MY + keyCell.y * TILE + TILE / 2, t);
+  // fog edge vignette around Sinta
+  if (phase !== 'title') {
+    const cx = MX + rx * TILE + TILE / 2, cy = MY + ry * TILE + TILE / 2;
+    const g = ctx.createRadialGradient(cx, cy, TILE * 2.2, cx, cy, TILE * (FOG_R + 1.6));
+    g.addColorStop(0, 'rgba(10,8,20,0)');
+    g.addColorStop(1, 'rgba(10,8,20,0.42)');
+    ctx.fillStyle = g;
+    ctx.fillRect(MX - 6, MY - 6, COLS * TILE + 12, ROWS * TILE + 12);
+    drawSinta(cx, cy, t);
+  }
+  ctx.strokeStyle = '#6d5a8a'; ctx.lineWidth = 3;
+  ctx.strokeRect(MX - 6, MY - 6, COLS * TILE + 12, ROWS * TILE + 12);
+}
+function drawMinimap() {
+  const X = 916, Y = 128, S = 10.6;
+  ctx.fillStyle = 'rgba(24,18,40,0.92)';
+  rr(X - 14, Y - 40, COLS * S + 28, ROWS * S + 118, 14); ctx.fill();
+  ctx.strokeStyle = '#6d5a8a'; ctx.lineWidth = 2; ctx.stroke();
+  text('🗺 MAP — FILLS AS YOU GO', X + COLS * S / 2, Y - 22, 15, '#ffd93d', 'center', 900);
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    const id = idx(x, y);
+    if (!explored.has(id) && phase !== 'title') {
+      ctx.fillStyle = '#171226';
+    } else if (grid[id] === 1) {
+      ctx.fillStyle = seen.has(id) || phase === 'title' ? '#7a5a8a' : '#4a3a5e';
+    } else {
+      ctx.fillStyle = seen.has(id) || phase === 'title' ? '#e8d9b8' : '#8a7a68';
+    }
+    ctx.fillRect(X + x * S, Y + y * S, S - 0.6, S - 0.6);
+  }
+  const dot = (cx, cy, c, r) => {
+    ctx.fillStyle = c; ctx.beginPath();
+    ctx.arc(X + cx * S + S / 2, Y + cy * S + S / 2, r, 0, 7); ctx.fill();
+    ctx.strokeStyle = '#14101f'; ctx.lineWidth = 1.6; ctx.stroke();
+  };
+  if (!hasKey && (explored.has(idx(keyCell.x, keyCell.y)) || phase === 'title'))
+    dot(keyCell.x, keyCell.y, '#ffd93d', 5.5);
+  if (hasKey || explored.has(idx(exitCell.x, exitCell.y)) || phase === 'title')
+    dot(exitCell.x, exitCell.y, '#4fc9ff', 6);
+  dot(px, py, '#ff4f7b', 6);
+  const pct = Math.round(100 * explored.size / (COLS * ROWS));
+  text('Explored ' + pct + '%   ● you   ● key   ● KRL gate', X + COLS * S / 2, Y + ROWS * S + 22, 13.5, '#cbb8ff', 'center', 700);
+  text(hasKey ? '🔑 key in hand — gate is open!' : '🔑 find the ticket-counter key', X + COLS * S / 2, Y + ROWS * S + 44, 14.5, hasKey ? '#7be495' : '#ffd93d', 'center', 800);
+  text('WASD / arrows / swipe · R restart · N new market', X + COLS * S / 2, Y + ROWS * S + 66, 13, '#9a8ab8', 'center', 600);
+}
+function drawHUD(t) {
+  ctx.fillStyle = '#1d1730'; ctx.fillRect(0, 0, W, 112);
+  ctx.fillStyle = '#ffd93d'; ctx.fillRect(0, 112, W, 3);
+  text('SINTA HAS 90 SECONDS TO CROSS PASAR SENEN', 34, 30, 27, '#fff4d6', 'left', 900);
+  text('before the last KRL leaves · 31×21 stalls · 3 gates · 1 ticket key · stalls shuffle every 10s', 34, 60, 16.5, '#cbb8ff', 'left', 600);
+  // timer
+  const urgent = timeLeft <= 15 && phase === 'play';
+  const tc = urgent && Math.sin(t * 10) > 0 ? '#ff4f4f' : '#ffd93d';
+  ctx.fillStyle = 'rgba(255,255,255,0.07)';
+  rr(700, 14, 168, 84, 12); ctx.fill();
+  text('⏱ LAST KRL IN', 784, 32, 13, '#cbb8ff', 'center', 800);
+  text(Math.ceil(timeLeft) + 's', 784, 68, 42, tc, 'center', 900);
+  // steps + score pace
+  ctx.fillStyle = 'rgba(255,255,255,0.07)';
+  rr(882, 14, 168, 84, 12); ctx.fill();
+  text('👣 STEPS', 966, 32, 13, '#cbb8ff', 'center', 800);
+  text(String(steps), 966, 68, 42, '#fff4d6', 'center', 900);
+  // shuffle countdown
+  ctx.fillStyle = shiftWarn > 0 ? 'rgba(255,79,79,0.25)' : 'rgba(255,255,255,0.07)';
+  rr(1064, 14, 182, 84, 12); ctx.fill();
+  text('🏪 STALLS SHUFFLE', 1155, 32, 13, '#cbb8ff', 'center', 800);
+  text(phase === 'play' ? Math.ceil(shiftIn) + 's' : '—', 1155, 68, 42, shiftWarn > 0 ? '#ff8a8a' : '#7be495', 'center', 900);
+  // objective line
+  text(hasKey ? 'Objective: reach the blue KRL gate (top-right) ➜'
+              : 'Objective: find the 🔑 ticket-counter key, then reach the KRL gate',
+       34, 90, 17, hasKey ? '#7be495' : '#ffe9a8', 'left', 800);
+  text('seed ' + seed, 1246, 90, 14, '#9a8ab8', 'right', 600);
+  if (bannerT > 0 && banner) {
+    ctx.fillStyle = 'rgba(20,14,36,0.88)';
+    const w = Math.min(760, 30 + banner.length * 10.5);
+    rr(W / 2 - w / 2, 706, w, 46, 23); ctx.fill();
+    ctx.strokeStyle = '#ffd93d'; ctx.lineWidth = 2; ctx.stroke();
+    text(banner, W / 2, 730, 19, '#fff4d6', 'center', 800);
+  }
+}
+function drawTrain(x, y, scale, lit) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(scale, scale);
+  ctx.fillStyle = '#2c5f8a'; rr(0, 0, 340, 74, 14); ctx.fill();
+  ctx.fillStyle = '#e8eef4'; rr(0, 0, 340, 26, 12); ctx.fill();
+  ctx.fillStyle = '#c94f4f'; ctx.fillRect(0, 58, 340, 10);
+  for (let i = 0; i < 7; i++) {
+    ctx.fillStyle = lit ? '#ffd93d' : '#9fc4dd';
+    rr(16 + i * 46, 32, 34, 22, 4); ctx.fill();
+  }
+  text('KRL · SENEN → BOGOR', 170, 13, 15, '#173a5e', 'center', 900);
+  ctx.fillStyle = '#26202e';
+  for (const wx of [40, 90, 250, 300]) { ctx.beginPath(); ctx.arc(wx, 82, 11, 0, 7); ctx.fill(); }
+  ctx.restore();
+}
+function panel(title, lines, accent) {
+  ctx.fillStyle = 'rgba(12,9,24,0.66)'; ctx.fillRect(0, 115, W, H - 115);
+  ctx.fillStyle = 'rgba(29,23,48,0.96)';
+  rr(290, 158, 700, 438, 22); ctx.fill();
+  ctx.strokeStyle = accent; ctx.lineWidth = 3; ctx.stroke();
+  let y = 208;
+  for (const [t, size, color, weight] of lines) {
+    text(t, W / 2, y, size, color, 'center', weight || 700);
+    y += size + 16;
+  }
+}
+function drawTitle(t) {
+  drawMaze(t); drawMinimap(); drawHUD(t);
+  panel('title', [
+    ['🚆 SINTA HAS 90 SECONDS', 44, '#ffd93d', 900],
+    ['to cross Pasar Senen before the last KRL leaves', 24, '#fff4d6', 800],
+    ['', 8, '#fff'],
+    ['The night market is a 31×21 maze of stalls — and every', 19, '#cbb8ff', 600],
+    ['10 seconds the stallholders shuffle them. Aisles close,', 19, '#cbb8ff', 600],
+    ['aisles open. Your lantern sees 4 stalls ahead; the map', 19, '#cbb8ff', 600],
+    ['fills in as you walk. Grab the 🔑 ticket-counter key,', 19, '#cbb8ff', 600],
+    ['then sprint through the KRL gate. Score = seconds', 19, '#cbb8ff', 600],
+    ['left × 100 − steps. The train will not wait.', 19, '#cbb8ff', 600],
+    ['', 6, '#fff'],
+    ['▶  PRESS ENTER / TAP TO RUN', 26, '#7be495', 900],
+    ['WASD · arrows · swipe' + (bestScore ? '   ·   best score ' + bestScore : ''), 16, '#9a8ab8', 600],
+  ], '#ffd93d');
+  drawTrain(470, 648, 0.92, true);
+}
+function drawEnd(t) {
+  drawMaze(t); drawMinimap(); drawHUD(t);
+  if (phase === 'win') {
+    panel('win', [
+      ['🎉 SINTA CAUGHT THE LAST KRL!', 40, '#7be495', 900],
+      ['Through the gate with ' + Math.ceil(timeLeft) + ' seconds to spare', 22, '#fff4d6', 700],
+      ['', 8, '#fff'],
+      ['⏱ time left  ' + Math.ceil(timeLeft) + 's × 100  =  ' + (Math.ceil(timeLeft) * 100), 24, '#cbb8ff', 700],
+      ['👣 steps taken  ' + steps + '  →  −' + steps, 24, '#cbb8ff', 700],
+      ['🏆 SCORE  ' + score + (score >= bestScore && score > 0 ? '   (best!)' : '   ·   best ' + bestScore), 34, '#ffd93d', 900],
+      ['', 6, '#fff'],
+      ['▶  ENTER / R — run the market again', 22, '#7be495', 900],
+      ['N — a new market (new seed)', 16, '#9a8ab8', 600],
+    ], '#7be495');
+    drawTrain(470, 648, 0.92, true);
+    drawSinta(640, 634, t);
+  } else {
+    panel('lose', [
+      ['🚆 THE LAST KRL LEFT WITHOUT HER', 38, '#ff8a8a', 900],
+      ['Ninety seconds, ' + steps + ' steps, and the stalls won this time.', 21, '#fff4d6', 700],
+      ['', 8, '#fff'],
+      [hasKey ? 'She had the key — the gate was just too far.' : 'The ticket-counter key is still somewhere in the market…', 20, '#cbb8ff', 600],
+      ['Watch the shuffle timer: a closing aisle can be', 20, '#cbb8ff', 600],
+      ['dodged, an opening one is a shortcut. Trust the map.', 20, '#cbb8ff', 600],
+      ['', 6, '#fff'],
+      ['▶  ENTER / R — try again, same market', 22, '#7be495', 900],
+      ['N — a new market (new seed)', 16, '#9a8ab8', 600],
+    ], '#ff8a8a');
+    drawTrain(760, 648, 0.92, false);
+    drawSinta(520, 634, t);
+  }
+}
+function draw(t) {
+  const scale = Math.min(cv.width / W, cv.height / H);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#14101f'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(scale, 0, 0, scale, (cv.width - W * scale) / 2, (cv.height - H * scale) / 2);
+  if (phase === 'title') drawTitle(t);
+  else if (phase === 'win' || phase === 'lose') drawEnd(t);
+  else { drawMaze(t); drawMinimap(); drawHUD(t); }
+}
+function fit() {
+  cv.width = innerWidth * devicePixelRatio;
+  cv.height = innerHeight * devicePixelRatio;
+}
+addEventListener('resize', fit);
+fit();
+reset();
+
+// ---- deterministic screenshot scenes (?shot=title|play|key|win) ----
+function walkPathTo(tx, ty, fraction) {
+  const path = bfsPath(px, py, tx, ty);
+  const n = Math.max(1, Math.floor(path.length * fraction));
+  for (let i = 1; i < n; i++) {
+    px = path[i].x; py = path[i].y; steps++;
+    trail.push(idx(px, py)); markSeen();
+  }
+  rx = px; ry = py;
+}
+if (SHOT === 'title') {
+  phase = 'title';
+  // Show the whole market behind the title panel.
+  for (let i = 0; i < COLS * ROWS; i++) { explored.add(i); seen.add(i); }
+  px = start.x; py = start.y; rx = px; ry = py;
+} else if (SHOT === 'play') {
+  phase = 'play'; timeLeft = 63; shiftIn = 4;
+  walkPathTo(keyCell.x, keyCell.y, 0.55);
+  banner = 'The stalls shuffle in 4s — watch the aisles move!';
+  bannerT = 99;
+} else if (SHOT === 'key') {
+  phase = 'play'; timeLeft = 38; shiftIn = 7;
+  walkPathTo(keyCell.x, keyCell.y, 1);
+  hasKey = true;
+  banner = 'Ticket-counter key! Now run for the KRL gate →';
+  bannerT = 99;
+  walkPathTo(exitCell.x, exitCell.y, 0.45);
+} else if (SHOT === 'win') {
+  phase = 'play'; timeLeft = 24; shiftIn = 6;
+  walkPathTo(keyCell.x, keyCell.y, 1);
+  hasKey = true;
+  walkPathTo(exitCell.x, exitCell.y, 1);
+  steps = 118; timeLeft = 24;
+  winRun();
+}
+say('Sinta Has 90 Seconds to Cross Pasar Senen. Press Enter to run.');
+requestAnimationFrame(update);
+</script>
+</body>
+</html>
